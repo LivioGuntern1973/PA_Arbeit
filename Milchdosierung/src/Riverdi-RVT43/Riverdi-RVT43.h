@@ -12,9 +12,9 @@
 #include "platform.h"
 
 /**
- * @brief Display a centered line of text on the Riverdi RVT43HLBNWC00-B.
+ * @brief Display text or a portrait dosing keypad on the Riverdi RVT43HLBNWC00-B.
  *
- * A dedicated thread opens the EVE host, initializes the panel and draws text.
+ * A dedicated thread opens the EVE host, initializes the panel, draws frames and reads touch input.
  * The PA10 interrupt handler wakes that thread. The thread reads and clears
  * the EVE interrupt flags to confirm a display-list swap. Boot and frame waits
  * have time limits. On a display fault the thread closes the host and reports
@@ -28,32 +28,9 @@
  *
  * @par Usage
  * Create one RiverdiRVT43 instance for the connected display in thread context.
- * Call setText() during initialization or after getState() reports State::Ready.
- * Keep the object alive while the display is in use. To retry after a fault,
- * destroy the existing object and create a new one.
- *
- * @par Example
- * @code{.cpp}
- * #include "Riverdi-RVT43/Riverdi-RVT43.h"
- * #include <cstdio>
- *
- * int main()
- * {
- *     RiverdiRVT43 display;
- *     while (display.getState() == RiverdiRVT43::State::Initializing) {
- *         thread_sleep_for(10);
- *     }
- *
- *     if (display.getState() == RiverdiRVT43::State::Ready && display.setText("MilkMate ready")) {
- *         while (display.getState() == RiverdiRVT43::State::Ready) {
- *             thread_sleep_for(100);
- *         }
- *     }
- *
- *     std::printf("Display error\n");
- *     return 1;
- * }
- * @endcode
+ * Select View::Buttons for the dosing keypad. After getState() reports State::Ready,
+ * poll takeButtonPress() for new touches and isButtonHeld() for continuous touch.
+ * Use setButtons() to reflect the current dosing operation. In View::Text, use setText().
  */
 class RiverdiRVT43
 {
@@ -62,8 +39,18 @@ public:
     enum class State {
         Initializing, ///< The display thread is starting or configuring the panel.
         Ready,        ///< The initial frame has been confirmed and the panel accepts updates.
-        Error         ///< Starting the thread, initializing the panel or drawing a frame failed.
+        Error         ///< The worker, display initialization, drawing or touch communication failed.
     };
+
+    enum class View { Text, Buttons };
+
+    /** @brief The six preset values correspond to their volume in milliliters. */
+    enum class Button : uint16_t {
+        None, OnOff, Jog,
+        Ml100 = 100, Ml200 = 200, Ml250 = 250, Ml300 = 300, Ml500 = 500, Ml1000 = 1000
+    };
+
+    enum class ButtonState { Available, Active, Disabled };
 
     static constexpr std::size_t MaxTextLength = 31; ///< Maximum number of printable ASCII characters.
 
@@ -73,7 +60,7 @@ public:
      * Use getState() to check the result of initialization.
      * @pre Call from thread context after Mbed OS has started.
      */
-    RiverdiRVT43();
+    explicit RiverdiRVT43(View view = View::Text);
 
     /**
      * @brief Request shutdown and join the display thread.
@@ -92,10 +79,27 @@ public:
      * @param[in] text Null-terminated string of up to MaxTextLength printable ASCII
      * characters (0x20 to 0x7E). An empty string clears the screen.
      * @retval true The text was queued for drawing.
-     * @retval false The input was null or invalid, or the display is in State::Error.
+     * @retval false The input was invalid, the text view is unused or the display is in State::Error.
      * @pre Call from thread context.
      */
     bool setText(const char *text);
+
+    /**
+     * @brief Set the active button and whether touch input is enabled.
+     * Button::None makes all buttons available when enabled. Selecting a button
+     * highlights it and disables the others. Passing false disables all buttons.
+     * @pre Call from thread context.
+     */
+    void setButtons(Button active = Button::None, bool enabled = true);
+
+    /** @brief Read a button's current display and input state from thread context. */
+    ButtonState getButtonState(Button button) const;
+
+    /** @brief Consume one new press from an enabled button, or return Button::None. */
+    Button takeButtonPress();
+
+    /** @brief Check whether the press still has contact within the same button. */
+    bool isButtonHeld(Button button) const;
 
     /**
      * @brief Read the current display state atomically.
@@ -107,25 +111,31 @@ public:
     State getState() const;
 
 private:
-    static constexpr uint32_t StopFlag = 1U << 0;      ///< Request cooperative shutdown.
-    static constexpr uint32_t TextFlag = 1U << 1;      ///< A text update is pending.
-    static constexpr uint32_t InterruptFlag = 1U << 2; ///< PA10 detected a falling edge on INT_N.
+    static constexpr uint32_t StopFlag = 1U << 0;       ///< Request cooperative shutdown.
+    static constexpr uint32_t UpdateFlag = 1U << 1;     ///< A frame update is pending.
+    static constexpr uint32_t InterruptFlag = 1U << 2;  ///< PA10 detected a falling edge on INT_N.
 
-    Gpu_Hal_Context_t m_Host{};                       ///< Zero-initialized EVE context owned by the display thread.
-    rtos::Mutex m_TextMutex;                          ///< Protects the pending text and its notification.
-    char m_Text[MaxTextLength + 1]{};                  ///< Pending text, including its null terminator.
-    std::atomic<State> m_State{State::Initializing};  ///< Status shared with callers.
-    rtos::Thread m_Thread;                            ///< Thread that owns the EVE host and processes display updates.
-    bool m_ThreadStarted = false;                     ///< Tracks whether the destructor needs to join the thread.
+    const View m_View;
+    Gpu_Hal_Context_t m_Host{};                        ///< EVE context owned by the display thread.
+    mutable rtos::Mutex m_Mutex;                      ///< Protects the frame and button state shared with callers.
+    char m_Text[MaxTextLength + 1]{};
+    Button m_ActiveButton = Button::None;
+    Button m_PendingPress = Button::None;
+    Button m_HeldButton = Button::None;
+    bool m_ButtonsEnabled = true;
+    bool m_TouchDown = true;                           ///< Wait for a release before accepting the first press.
+    std::atomic<State> m_State{State::Initializing};   ///< Status shared with callers.
+    rtos::Thread m_Thread;                             ///< Thread that owns the EVE host and processes display updates.
+    bool m_ThreadStarted = false;                      ///< Tracks whether the destructor needs to join the thread.
 
-    /** @brief Initialize the panel, process text updates and close the host on fault or shutdown. */
+    /** @brief Initialize the panel, process frame updates and close the host on fault or shutdown. */
     void threadTask();
 
     /**
      * @brief Open the host, boot EVE, configure panel timings and display the initial frame.
      *
      * Registers the PA10 callback before enabling the EVE swap interrupt.
-     * @return Whether the panel is ready for text updates.
+     * @return Whether the panel is ready for updates.
      */
     bool initialize();
 
@@ -146,6 +156,11 @@ private:
      * @return Whether the frame swap was confirmed.
      */
     bool drawText(const char *text);
+
+    bool drawFrame();
+    bool drawButtons(Button active, bool enabled);
+    bool readTouch();
+    bool writeCommands(const uint32_t *commands, std::size_t wordCount);
 
     /**
      * @brief Wait for and acknowledge the EVE display-list swap interrupt.

@@ -1,6 +1,6 @@
 /**
  * @file Riverdi-RVT43.cpp
- * @brief EVE initialization, text rendering and interrupt handling for RiverdiRVT43.
+ * @brief EVE initialization, rendering, touch input and interrupt handling for RiverdiRVT43.
  */
 
 #include "Riverdi-RVT43.h"
@@ -11,18 +11,83 @@
 namespace {
 using rtos::Kernel::Clock;
 using std::chrono::milliseconds;
+using Button = RiverdiRVT43::Button;
+using ButtonState = RiverdiRVT43::ButtonState;
 
 constexpr milliseconds BootTimeout{500};
 constexpr milliseconds BootPollInterval{10};
 constexpr milliseconds FrameTimeout{250};
+constexpr milliseconds TouchPollInterval{10};
 constexpr uint16_t DisplayEnable = 1U << 15;
 constexpr uint16_t PanelDriveStrength = 1U << 12;
 constexpr uint16_t InterruptMask = INT_SWAP;
 constexpr uint16_t EveInterruptBits = 0x01FF;
-constexpr uint16_t Font = 24;
+constexpr uint8_t EveId = 0x7C;
+constexpr uint32_t PortraitRotation = 2;
+constexpr uint32_t NoTouch = 0x80008000;
+
+struct ButtonDefinition {
+    Button button;
+    char label[8];
+};
+
+constexpr ButtonDefinition Buttons[] = {
+    {Button::Ml100, "100 ml"}, {Button::Ml200, "200 ml"},
+    {Button::Ml250, "250 ml"}, {Button::Ml300, "300 ml"},
+    {Button::Ml500, "500 ml"}, {Button::Ml1000, "1000 ml"},
+    {Button::OnOff, "Ein/Aus"}, {Button::Jog, "Tippen"},
+};
+constexpr std::size_t ButtonCount = sizeof(Buttons) / sizeof(Buttons[0]);
+constexpr int Columns = 2;
+constexpr int Rows = ButtonCount / Columns;
+constexpr int Margin = 16;
+constexpr int Gap = 12;
+constexpr uint16_t ButtonWidth = (DispHeight - 2 * Margin - (Columns - 1) * Gap) / Columns;
+constexpr uint16_t ButtonHeight = (DispWidth - 2 * Margin - (Rows - 1) * Gap) / Rows;
+constexpr uint16_t ButtonFont = 28;
+constexpr uint32_t AvailableColor = 0x4E705F;
+constexpr uint32_t ActiveColor = 0x087D31;
+constexpr uint32_t DisabledColor = 0xC7CBC8;
+
+uint16_t buttonX(std::size_t index)
+{
+    return Margin + (index % Columns) * (ButtonWidth + Gap);
+}
+
+uint16_t buttonY(std::size_t index)
+{
+    return Margin + (index / Columns) * (ButtonHeight + Gap);
+}
+
+ButtonState buttonState(Button button, Button active, bool enabled)
+{
+    if (!enabled || button == Button::None || (active != Button::None && button != active)) {
+        return ButtonState::Disabled;
+    }
+    return button == active ? ButtonState::Active : ButtonState::Available;
+}
+
+uint32_t packPair(uint16_t low, uint16_t high)
+{
+    return uint32_t(low) | (uint32_t(high) << 16);
+}
+
+constexpr std::size_t wordsForBytes(std::size_t bytes)
+{
+    return (bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+}
+
+std::size_t writeString(uint32_t *destination, const char *text)
+{
+    const std::size_t bytes = std::strlen(text) + 1;
+    const std::size_t words = wordsForBytes(bytes);
+    destination[words - 1] = 0; // Pad the terminated string to a complete command word.
+    std::memcpy(destination, text, bytes);
+    return words;
+}
 } // namespace
 
-RiverdiRVT43::RiverdiRVT43() : m_Thread(osPriorityNormal)
+RiverdiRVT43::RiverdiRVT43(View view) : m_View(view), m_Thread(osPriorityNormal)
 {
     m_ThreadStarted = m_Thread.start(mbed::callback(this, &RiverdiRVT43::threadTask)) == osOK;
     if (!m_ThreadStarted) {
@@ -40,7 +105,7 @@ RiverdiRVT43::~RiverdiRVT43()
 
 bool RiverdiRVT43::setText(const char *text)
 {
-    if (!text) {
+    if (m_View != View::Text || !text) {
         return false;
     }
 
@@ -51,13 +116,51 @@ bool RiverdiRVT43::setText(const char *text)
         }
     }
 
-    mbed::ScopedLock<rtos::Mutex> lock(m_TextMutex);
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
     if (getState() == State::Error) {
         return false;
     }
     std::memcpy(m_Text, text, length + 1);
-    m_Thread.flags_set(TextFlag);
+    m_Thread.flags_set(UpdateFlag);
     return true;
+}
+
+void RiverdiRVT43::setButtons(Button active, bool enabled)
+{
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+    if (m_View != View::Buttons || getState() == State::Error
+        || (m_ActiveButton == active && m_ButtonsEnabled == enabled)) {
+        return;
+    }
+
+    m_ActiveButton = active;
+    m_ButtonsEnabled = enabled;
+    m_PendingPress = Button::None; // Discard presses made before the state changed.
+    if (buttonState(m_HeldButton, active, enabled) == ButtonState::Disabled) {
+        m_HeldButton = Button::None;
+    }
+    m_Thread.flags_set(UpdateFlag);
+}
+
+RiverdiRVT43::ButtonState RiverdiRVT43::getButtonState(Button button) const
+{
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+    const bool enabled = m_View == View::Buttons && getState() == State::Ready && m_ButtonsEnabled;
+    return buttonState(button, m_ActiveButton, enabled);
+}
+
+RiverdiRVT43::Button RiverdiRVT43::takeButtonPress()
+{
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+    const Button pressed = getState() == State::Ready ? m_PendingPress : Button::None;
+    m_PendingPress = Button::None;
+    return pressed;
+}
+
+bool RiverdiRVT43::isButtonHeld(Button button) const
+{
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+    return getState() == State::Ready && button != Button::None && button == m_HeldButton;
 }
 
 RiverdiRVT43::State RiverdiRVT43::getState() const
@@ -70,26 +173,28 @@ void RiverdiRVT43::threadTask()
     if (initialize()) {
         m_State.store(State::Ready);
         while (!stopRequested()) {
-            rtos::ThisThread::flags_wait_any(StopFlag | TextFlag, false);
+            if (m_View == View::Buttons) {
+                rtos::ThisThread::flags_wait_any_for(StopFlag | UpdateFlag, TouchPollInterval, false);
+            } else {
+                rtos::ThisThread::flags_wait_any(StopFlag | UpdateFlag, false);
+            }
             if (stopRequested()) {
                 break;
             }
-
-            char text[sizeof(m_Text)];
-            {
-                mbed::ScopedLock<rtos::Mutex> lock(m_TextMutex);
-                rtos::ThisThread::flags_clear(TextFlag);
-                std::memcpy(text, m_Text, sizeof(text));
+            if ((rtos::ThisThread::flags_get() & UpdateFlag) && !drawFrame()) {
+                break;
             }
-            if (!drawText(text)) {
+            if (m_View == View::Buttons && !readTouch()) {
                 break;
             }
         }
     }
 
-    close();
     if (!stopRequested()) {
         m_State.store(State::Error);
+    }
+    close();
+    if (!stopRequested()) {
         // Keep the thread available for the destructor's stop signal after a fault.
         rtos::ThisThread::flags_wait_any(StopFlag);
     }
@@ -118,7 +223,7 @@ bool RiverdiRVT43::initialize()
         return false;
     }
     Gpu_HostCommand(&m_Host, GPU_ACTIVE_M);
-    if (!waitForRegister(REG_ID, 0x7C) || !waitForRegister(REG_CPURESET, 0)) {
+    if (!waitForRegister(REG_ID, EveId) || !waitForRegister(REG_CPURESET, 0)) {
         return false;
     }
 
@@ -157,6 +262,15 @@ bool RiverdiRVT43::initialize()
     if (!waitForSwap()) {
         return false;
     }
+    if (m_View == View::Buttons) {
+        // Rotate the display list and touch calibration together.
+        const uint32_t rotation[] = {CMD_SETROTATE, PortraitRotation};
+        Gpu_Hal_Wr8(&m_Host, REG_CTOUCH_EXTENDED, CTOUCH_MODE_COMPATIBILITY);
+        Gpu_Hal_Wr8(&m_Host, REG_TOUCH_MODE, TOUCHMODE_CONTINUOUS);
+        if (!writeCommands(rotation, 2) || !drawFrame()) {
+            return false;
+        }
+    }
     Gpu_Hal_Wr8(&m_Host, REG_PWM_DUTY, 128);
     return hostReady();
 }
@@ -194,33 +308,126 @@ bool RiverdiRVT43::drawText(const char *text)
 {
     // The STM32 stores EVE's 32-bit command words in little-endian order.
     constexpr std::size_t HeaderWords = 7;
-    constexpr std::size_t TextWords = (MaxTextLength + sizeof(uint32_t)) / sizeof(uint32_t);
+    constexpr std::size_t TextWords = wordsForBytes(MaxTextLength + 1);
     uint32_t commands[HeaderWords + TextWords + 2] = {
         CMD_DLSTART,
         CLEAR_COLOR_RGB(0, 0, 0),
         CLEAR(1, 1, 1),
         COLOR_RGB(255, 255, 255),
         CMD_TEXT,
-        uint32_t(DispWidth / 2) | (uint32_t(DispHeight / 2) << 16),
-        Font | (OPT_CENTER << 16),
+        packPair(DispWidth / 2, DispHeight / 2),
+        packPair(24, OPT_CENTER),
     };
 
-    const std::size_t textBytes = std::strlen(text) + 1;
-    std::memcpy(commands + HeaderWords, text, textBytes);
-    // Pad the terminated string to a whole word before the next command.
-    const std::size_t paddedTextWords = (textBytes + sizeof(uint32_t) - 1) / sizeof(uint32_t);
-    const std::size_t end = HeaderWords + paddedTextWords;
+    const std::size_t end = HeaderWords + writeString(commands + HeaderWords, text);
     commands[end] = DISPLAY();
     commands[end + 1] = CMD_SWAP;
-    const std::size_t commandBytes = (end + 2) * sizeof(uint32_t);
+    return writeCommands(commands, end + 2) && waitForSwap();
+}
 
+bool RiverdiRVT43::drawFrame()
+{
+    if (m_View == View::Buttons) {
+        Button active;
+        bool enabled;
+        {
+            mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+            rtos::ThisThread::flags_clear(UpdateFlag);
+            active = m_ActiveButton;
+            enabled = m_ButtonsEnabled;
+        }
+        return drawButtons(active, enabled);
+    }
+
+    char text[sizeof(m_Text)];
+    {
+        mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+        rtos::ThisThread::flags_clear(UpdateFlag);
+        std::memcpy(text, m_Text, sizeof(text));
+    }
+    return drawText(text);
+}
+
+bool RiverdiRVT43::drawButtons(Button active, bool enabled)
+{
+    constexpr std::size_t HeaderWords = 3;
+    constexpr std::size_t WordsPerButton = 7 + wordsForBytes(sizeof(Buttons[0].label));
+    uint32_t commands[HeaderWords + ButtonCount * WordsPerButton + 2] = {
+        CMD_DLSTART,
+        CLEAR_COLOR_RGB(243, 246, 241),
+        CLEAR(1, 1, 1),
+    };
+
+    std::size_t next = HeaderWords;
+    for (std::size_t i = 0; i < ButtonCount; ++i) {
+        const auto state = buttonState(Buttons[i].button, active, enabled);
+        const bool disabled = state == ButtonState::Disabled;
+        const uint32_t color = state == ButtonState::Active ? ActiveColor
+                             : disabled ? DisabledColor : AvailableColor;
+        commands[next++] = CMD_FGCOLOR;
+        commands[next++] = color;
+        commands[next++] = disabled ? COLOR_RGB(65, 75, 68) : COLOR_RGB(255, 255, 255);
+        commands[next++] = CMD_BUTTON;
+        commands[next++] = packPair(buttonX(i), buttonY(i));
+        commands[next++] = packPair(ButtonWidth, ButtonHeight);
+        commands[next++] = packPair(ButtonFont, OPT_FLAT);
+        next += writeString(commands + next, Buttons[i].label);
+    }
+    commands[next++] = DISPLAY();
+    commands[next++] = CMD_SWAP;
+    return writeCommands(commands, next) && waitForSwap();
+}
+
+bool RiverdiRVT43::readTouch()
+{
+    // A disconnected SPI device can still complete a transfer.
+    if (Gpu_Hal_Rd8(&m_Host, REG_ID) != EveId || !hostReady()) {
+        return false;
+    }
+    const uint32_t position = Gpu_Hal_Rd32(&m_Host, REG_CTOUCH_TOUCH0_XY);
+    if (!hostReady()) {
+        return false;
+    }
+
+    const bool touchDown = position != NoTouch;
+    Button touched = Button::None;
+    if (touchDown) {
+        const uint16_t x = position >> 16;
+        const uint16_t y = position & 0xFFFF;
+        for (std::size_t i = 0; i < ButtonCount; ++i) {
+            const uint16_t left = buttonX(i);
+            const uint16_t top = buttonY(i);
+            if (x >= left && x < left + ButtonWidth && y >= top && y < top + ButtonHeight) {
+                touched = Buttons[i].button;
+                break;
+            }
+        }
+    }
+
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+    if (!m_TouchDown && buttonState(touched, m_ActiveButton, m_ButtonsEnabled) != ButtonState::Disabled) {
+        m_HeldButton = touched;
+        if (m_PendingPress == Button::None) {
+            m_PendingPress = touched;
+        }
+    } else if (touched != m_HeldButton) {
+        // Sliding out ends the hold. A new press requires lifting the finger.
+        m_HeldButton = Button::None;
+    }
+    m_TouchDown = touchDown;
+    return true;
+}
+
+bool RiverdiRVT43::writeCommands(const uint32_t *commands, std::size_t wordCount)
+{
+    const std::size_t commandBytes = wordCount * sizeof(uint32_t);
     // EVE writes the block into its FIFO, including any wraparound.
     const uint16_t space = Gpu_Hal_Rd16(&m_Host, REG_CMDB_SPACE);
     if (!hostReady() || space > CMD_FIFO_SIZE - 4 || (space & 3U) || space < commandBytes) {
         return false;
     }
     Gpu_Hal_WrMem(&m_Host, REG_CMDB_WRITE, reinterpret_cast<const uint8_t *>(commands), commandBytes);
-    return waitForSwap();
+    return hostReady();
 }
 
 bool RiverdiRVT43::waitForSwap()

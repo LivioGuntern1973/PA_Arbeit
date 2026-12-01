@@ -4,7 +4,7 @@
 
 #include <cstdio>
 
-#define WITH_FLOWMETER 0
+#define WITH_FLOWMETER 1
 
 int main()
 {

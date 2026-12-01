@@ -4,26 +4,36 @@
 
 #include <cstdio>
 
+#define WITH_FLOWMETER 0
+
 int main()
 {
     using Button = RiverdiRVT43::Button;
 
-    constexpr int MotorIndex = 1; // Pump 2 on the MilkMate board.
+    constexpr int MotorIndex = 3; // Pump 0..3 on the MilkMate board.
     constexpr int PollIntervalMs = 10;
     const PumpParameters pumpParameters = {
-        milk_pins::MOTOR_PWM[MotorIndex], milk_pins::MOTOR_DIR, milk_pins::MOTOR_ERROR[MotorIndex],
+        milk_pins::MOTOR_PWM[MotorIndex],
+        milk_pins::MOTOR_DIR,
+        milk_pins::MOTOR_ENABLE[MotorIndex],
+        milk_pins::MOTOR_ERROR[MotorIndex],
         1.4f, 12.0f, 3.6f // Estimated flow in l/min at 12 V (without a flowmeter).
     };
 
-    DigitalOut enableMotor(milk_pins::MOTOR_ENABLE[MotorIndex], 0);
+#if WITH_FLOWMETER
+    const FlowMeterParameters flowMeterParameters = {
+        milk_pins::FLOW_SDA, milk_pins::FLOW_SCL, 0x10
+    };
+    Dosierung dosing(pumpParameters, flowMeterParameters);
+#else
     Dosierung dosing(pumpParameters);
+#endif
+    dosing.setVolumeCorrection(0.0f);
+    dosing.pump.ignoreError();
+
     RiverdiRVT43 display(RiverdiRVT43::View::Buttons);
     while (display.getState() == RiverdiRVT43::State::Initializing) {
         thread_sleep_for(PollIntervalMs);
-    }
-
-    if (display.getState() == RiverdiRVT43::State::Ready) {
-        enableMotor = 1;
     }
 
     Button active = Button::None;
@@ -58,7 +68,7 @@ int main()
         thread_sleep_for(PollIntervalMs);
     }
 
-    enableMotor = 0;
+    dosing.pump.disable();
     dosing.stop();
     std::printf("Display error\n");
     return 1;

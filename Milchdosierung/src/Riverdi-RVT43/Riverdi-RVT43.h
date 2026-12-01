@@ -5,6 +5,9 @@
 #ifndef RIVERDI_RVT43_H_
 #define RIVERDI_RVT43_H_
 
+// Set to 1 to rotate the portrait display and touch input by 180 degrees.
+#define MILKMATE_DISPLAY_ROTATE_180 1
+
 #include "mbed.h"
 #include <atomic>
 #include <cstddef>

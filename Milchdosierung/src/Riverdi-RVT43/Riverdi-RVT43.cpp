@@ -23,7 +23,11 @@ constexpr uint16_t PanelDriveStrength = 1U << 12;
 constexpr uint16_t InterruptMask = INT_SWAP;
 constexpr uint16_t EveInterruptBits = 0x01FF;
 constexpr uint8_t EveId = 0x7C;
+#if MILKMATE_DISPLAY_ROTATE_180
+constexpr uint32_t PortraitRotation = 3;
+#else
 constexpr uint32_t PortraitRotation = 2;
+#endif
 constexpr uint32_t NoTouch = 0x80008000;
 
 struct ButtonDefinition {
@@ -40,23 +44,28 @@ constexpr ButtonDefinition Buttons[] = {
 constexpr std::size_t ButtonCount = sizeof(Buttons) / sizeof(Buttons[0]);
 constexpr int Columns = 2;
 constexpr int Rows = ButtonCount / Columns;
+constexpr uint16_t PortraitWidth = DispHeight;
+constexpr uint16_t PortraitHeight = DispWidth;
+constexpr uint16_t MenuHeight = 76;
 constexpr int Margin = 16;
 constexpr int Gap = 12;
-constexpr uint16_t ButtonWidth = (DispHeight - 2 * Margin - (Columns - 1) * Gap) / Columns;
-constexpr uint16_t ButtonHeight = (DispWidth - 2 * Margin - (Rows - 1) * Gap) / Rows;
+constexpr uint16_t ButtonWidth = (PortraitWidth - 2 * Margin - (Columns - 1) * Gap) / Columns;
+constexpr uint16_t ButtonHeight = (PortraitHeight - MenuHeight - 2 * Margin - (Rows - 1) * Gap) / Rows;
 constexpr uint16_t ButtonFont = 28;
 constexpr uint32_t AvailableColor = 0x4E705F;
 constexpr uint32_t ActiveColor = 0x087D31;
 constexpr uint32_t DisabledColor = 0xC7CBC8;
 
-uint16_t buttonX(std::size_t index)
-{
-    return Margin + (index % Columns) * (ButtonWidth + Gap);
-}
+struct ButtonPosition {
+    uint16_t x;
+    uint16_t y;
+};
 
-uint16_t buttonY(std::size_t index)
+ButtonPosition buttonPosition(std::size_t index)
 {
-    return Margin + (index / Columns) * (ButtonHeight + Gap);
+    const uint16_t x = Margin + (index % Columns) * (ButtonWidth + Gap);
+    const uint16_t y = MenuHeight + Margin + (index / Columns) * (ButtonHeight + Gap);
+    return {x, y};
 }
 
 ButtonState buttonState(Button button, Button active, bool enabled)
@@ -67,7 +76,7 @@ ButtonState buttonState(Button button, Button active, bool enabled)
     return button == active ? ButtonState::Active : ButtonState::Available;
 }
 
-uint32_t packPair(uint16_t low, uint16_t high)
+constexpr uint32_t packPair(uint16_t low, uint16_t high)
 {
     return uint32_t(low) | (uint32_t(high) << 16);
 }
@@ -350,16 +359,46 @@ bool RiverdiRVT43::drawFrame()
 
 bool RiverdiRVT43::drawButtons(Button active, bool enabled)
 {
-    constexpr std::size_t HeaderWords = 3;
-    constexpr std::size_t WordsPerButton = 7 + wordsForBytes(sizeof(Buttons[0].label));
-    uint32_t commands[HeaderWords + ButtonCount * WordsPerButton + 2] = {
+    constexpr char MenuTitle[] = "MilkMate";
+    constexpr uint16_t MenuCenterY = MenuHeight / 2;
+    constexpr uint16_t IconRight = PortraitWidth - Margin;
+    constexpr uint16_t IconLeft = IconRight - 24;
+    constexpr uint16_t IconLineGap = 8;
+    constexpr uint32_t header[] = {
         CMD_DLSTART,
         CLEAR_COLOR_RGB(243, 246, 241),
         CLEAR(1, 1, 1),
+        SAVE_CONTEXT(),
+        SCISSOR_XY(0, 0),
+        SCISSOR_SIZE(PortraitWidth, MenuHeight),
+        CLEAR_COLOR_RGB(23, 53, 42),
+        CLEAR(1, 0, 0),
+        RESTORE_CONTEXT(),
+        COLOR_RGB(243, 246, 241),
+        SAVE_CONTEXT(),
+        LINE_WIDTH(2 * 16),
+        BEGIN(LINES),
+        VERTEX2F(IconLeft * 16, (MenuCenterY - IconLineGap) * 16),
+        VERTEX2F(IconRight * 16, (MenuCenterY - IconLineGap) * 16),
+        VERTEX2F(IconLeft * 16, MenuCenterY * 16),
+        VERTEX2F(IconRight * 16, MenuCenterY * 16),
+        VERTEX2F(IconLeft * 16, (MenuCenterY + IconLineGap) * 16),
+        VERTEX2F(IconRight * 16, (MenuCenterY + IconLineGap) * 16),
+        END(),
+        RESTORE_CONTEXT(),
+        CMD_TEXT,
+        packPair(Margin, MenuCenterY),
+        packPair(30, OPT_CENTERY),
     };
 
-    std::size_t next = HeaderWords;
+    constexpr std::size_t HeaderWords = sizeof(header) / sizeof(header[0]);
+    constexpr std::size_t TitleWords = wordsForBytes(sizeof(MenuTitle));
+    constexpr std::size_t WordsPerButton = 7 + wordsForBytes(sizeof(Buttons[0].label));
+    uint32_t commands[HeaderWords + TitleWords + ButtonCount * WordsPerButton + 2];
+    std::memcpy(commands, header, sizeof(header));
+    std::size_t next = HeaderWords + writeString(commands + HeaderWords, MenuTitle);
     for (std::size_t i = 0; i < ButtonCount; ++i) {
+        const ButtonPosition position = buttonPosition(i);
         const auto state = buttonState(Buttons[i].button, active, enabled);
         const bool disabled = state == ButtonState::Disabled;
         const uint32_t color = state == ButtonState::Active ? ActiveColor
@@ -368,7 +407,7 @@ bool RiverdiRVT43::drawButtons(Button active, bool enabled)
         commands[next++] = color;
         commands[next++] = disabled ? COLOR_RGB(65, 75, 68) : COLOR_RGB(255, 255, 255);
         commands[next++] = CMD_BUTTON;
-        commands[next++] = packPair(buttonX(i), buttonY(i));
+        commands[next++] = packPair(position.x, position.y);
         commands[next++] = packPair(ButtonWidth, ButtonHeight);
         commands[next++] = packPair(ButtonFont, OPT_FLAT);
         next += writeString(commands + next, Buttons[i].label);
@@ -395,9 +434,9 @@ bool RiverdiRVT43::readTouch()
         const uint16_t x = position >> 16;
         const uint16_t y = position & 0xFFFF;
         for (std::size_t i = 0; i < ButtonCount; ++i) {
-            const uint16_t left = buttonX(i);
-            const uint16_t top = buttonY(i);
-            if (x >= left && x < left + ButtonWidth && y >= top && y < top + ButtonHeight) {
+            const ButtonPosition button = buttonPosition(i);
+            if (x >= button.x && x < button.x + ButtonWidth
+                && y >= button.y && y < button.y + ButtonHeight) {
                 touched = Buttons[i].button;
                 break;
             }

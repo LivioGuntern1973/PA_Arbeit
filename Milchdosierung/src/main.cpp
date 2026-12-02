@@ -2,6 +2,7 @@
 #include "MilkMatePinMap.h"
 #include "Riverdi-RVT43/Riverdi-RVT43.h"
 
+#include <cmath>
 #include <cstdio>
 
 #define WITH_FLOWMETER 1
@@ -28,10 +29,11 @@ int main()
 #else
     Dosierung dosing(pumpParameters);
 #endif
-    dosing.setVolumeCorrection(0.0f);
+    dosing.setVolumeCorrection(-5.0f);
     dosing.pump.ignoreError();
 
-    RiverdiRVT43 display(RiverdiRVT43::View::Buttons);
+    const FlowMeter *const flowMeter = dosing.flowmeter.get();
+    RiverdiRVT43 display(RiverdiRVT43::View::Buttons, flowMeter != nullptr);
     while (display.getState() == RiverdiRVT43::State::Initializing) {
         thread_sleep_for(PollIntervalMs);
     }
@@ -71,6 +73,10 @@ int main()
         }
 
         display.setButtons(active, readyToDose);
+        if (flowMeter) {
+            const auto volumeMl = static_cast<int32_t>(std::lround(flowMeter->getVolumeShortTerm()));
+            display.setFlowMeterStatus(volumeMl, dosing.getBubbleState() > 0);
+        }
         thread_sleep_for(PollIntervalMs);
     }
 

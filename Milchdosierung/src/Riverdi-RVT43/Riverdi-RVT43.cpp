@@ -6,6 +6,8 @@
 #include "Riverdi-RVT43.h"
 
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -47,25 +49,28 @@ constexpr int Rows = ButtonCount / Columns;
 constexpr uint16_t PortraitWidth = DispHeight;
 constexpr uint16_t PortraitHeight = DispWidth;
 constexpr uint16_t MenuHeight = 76;
+constexpr uint16_t VolumeRowHeight = 42;
 constexpr int Margin = 16;
 constexpr int Gap = 12;
 constexpr uint16_t ButtonWidth = (PortraitWidth - 2 * Margin - (Columns - 1) * Gap) / Columns;
-constexpr uint16_t ButtonHeight = (PortraitHeight - MenuHeight - 2 * Margin - (Rows - 1) * Gap) / Rows;
 constexpr uint16_t ButtonFont = 28;
 constexpr uint32_t AvailableColor = 0x4E705F;
 constexpr uint32_t ActiveColor = 0x087D31;
 constexpr uint32_t DisabledColor = 0xC7CBC8;
 
-struct ButtonPosition {
+struct ButtonBounds {
     uint16_t x;
     uint16_t y;
+    uint16_t height;
 };
 
-ButtonPosition buttonPosition(std::size_t index)
+ButtonBounds buttonBounds(std::size_t index, bool showFlowMeter)
 {
+    const uint16_t top = MenuHeight + (showFlowMeter ? VolumeRowHeight : 0);
+    const uint16_t height = (PortraitHeight - top - 2 * Margin - (Rows - 1) * Gap) / Rows;
     const uint16_t x = Margin + (index % Columns) * (ButtonWidth + Gap);
-    const uint16_t y = MenuHeight + Margin + (index / Columns) * (ButtonHeight + Gap);
-    return {x, y};
+    const uint16_t y = top + Margin + (index / Columns) * (height + Gap);
+    return {x, y, height};
 }
 
 ButtonState buttonState(Button button, Button active, bool enabled)
@@ -96,7 +101,8 @@ std::size_t writeString(uint32_t *destination, const char *text)
 }
 } // namespace
 
-RiverdiRVT43::RiverdiRVT43(View view) : m_View(view), m_Thread(osPriorityNormal)
+RiverdiRVT43::RiverdiRVT43(View view, bool showFlowMeter)
+    : m_View(view), m_ShowFlowMeter(showFlowMeter), m_Thread(osPriorityNormal)
 {
     m_ThreadStarted = m_Thread.start(mbed::callback(this, &RiverdiRVT43::threadTask)) == osOK;
     if (!m_ThreadStarted) {
@@ -148,6 +154,19 @@ void RiverdiRVT43::setButtons(Button active, bool enabled)
     if (buttonState(m_HeldButton, active, enabled) == ButtonState::Disabled) {
         m_HeldButton = Button::None;
     }
+    m_Thread.flags_set(UpdateFlag);
+}
+
+void RiverdiRVT43::setFlowMeterStatus(int32_t volumeMl, bool bubblesDetected)
+{
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+    if (m_View != View::Buttons || !m_ShowFlowMeter || getState() == State::Error
+        || (m_VolumeMl == volumeMl && m_BubblesDetected == bubblesDetected)) {
+        return;
+    }
+
+    m_VolumeMl = volumeMl;
+    m_BubblesDetected = bubblesDetected;
     m_Thread.flags_set(UpdateFlag);
 }
 
@@ -339,13 +358,17 @@ bool RiverdiRVT43::drawFrame()
     if (m_View == View::Buttons) {
         Button active;
         bool enabled;
+        int32_t volumeMl;
+        bool bubblesDetected;
         {
             mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
             rtos::ThisThread::flags_clear(UpdateFlag);
             active = m_ActiveButton;
             enabled = m_ButtonsEnabled;
+            volumeMl = m_VolumeMl;
+            bubblesDetected = m_BubblesDetected;
         }
-        return drawButtons(active, enabled);
+        return drawButtons(active, enabled, volumeMl, bubblesDetected);
     }
 
     char text[sizeof(m_Text)];
@@ -357,13 +380,15 @@ bool RiverdiRVT43::drawFrame()
     return drawText(text);
 }
 
-bool RiverdiRVT43::drawButtons(Button active, bool enabled)
+bool RiverdiRVT43::drawButtons(Button active, bool enabled, int32_t volumeMl, bool bubblesDetected)
 {
     constexpr char MenuTitle[] = "MilkMate";
     constexpr uint16_t MenuCenterY = MenuHeight / 2;
     constexpr uint16_t IconRight = PortraitWidth - Margin;
     constexpr uint16_t IconLeft = IconRight - 24;
     constexpr uint16_t IconLineGap = 8;
+    constexpr uint16_t WarningX = IconLeft - 40;
+    constexpr uint16_t WarningHalfWidth = 17;
     constexpr uint32_t header[] = {
         CMD_DLSTART,
         CLEAR_COLOR_RGB(243, 246, 241),
@@ -390,15 +415,51 @@ bool RiverdiRVT43::drawButtons(Button active, bool enabled)
         packPair(Margin, MenuCenterY),
         packPair(30, OPT_CENTERY),
     };
+    constexpr uint32_t warning[] = {
+        SAVE_CONTEXT(),
+        COLOR_RGB(255, 91, 87),
+        LINE_WIDTH(2 * 16),
+        BEGIN(LINE_STRIP),
+        VERTEX2F(WarningX * 16, (MenuCenterY - 16) * 16),
+        VERTEX2F((WarningX + WarningHalfWidth) * 16, (MenuCenterY + 13) * 16),
+        VERTEX2F((WarningX - WarningHalfWidth) * 16, (MenuCenterY + 13) * 16),
+        VERTEX2F(WarningX * 16, (MenuCenterY - 16) * 16),
+        END(),
+        BEGIN(LINES),
+        VERTEX2F(WarningX * 16, (MenuCenterY - 5) * 16),
+        VERTEX2F(WarningX * 16, (MenuCenterY + 1) * 16),
+        END(),
+        POINT_SIZE(2 * 16),
+        BEGIN(POINTS),
+        VERTEX2F(WarningX * 16, (MenuCenterY + 7) * 16),
+        END(),
+        RESTORE_CONTEXT(),
+    };
 
     constexpr std::size_t HeaderWords = sizeof(header) / sizeof(header[0]);
     constexpr std::size_t TitleWords = wordsForBytes(sizeof(MenuTitle));
+    constexpr std::size_t WarningWords = sizeof(warning) / sizeof(warning[0]);
+    constexpr std::size_t VolumeTextSize = sizeof("Gepumptes Volumen: -2147483648 ml");
+    constexpr std::size_t VolumeWords = 4 + wordsForBytes(VolumeTextSize);
     constexpr std::size_t WordsPerButton = 7 + wordsForBytes(sizeof(Buttons[0].label));
-    uint32_t commands[HeaderWords + TitleWords + ButtonCount * WordsPerButton + 2];
+    uint32_t commands[HeaderWords + TitleWords + WarningWords + VolumeWords + ButtonCount * WordsPerButton + 2];
     std::memcpy(commands, header, sizeof(header));
     std::size_t next = HeaderWords + writeString(commands + HeaderWords, MenuTitle);
+    if (m_ShowFlowMeter) {
+        if (bubblesDetected) {
+            std::memcpy(commands + next, warning, sizeof(warning));
+            next += WarningWords;
+        }
+        char volumeText[VolumeTextSize];
+        std::snprintf(volumeText, sizeof(volumeText), "Gepumptes Volumen: %" PRId32 " ml", volumeMl);
+        commands[next++] = COLOR_RGB(23, 53, 42);
+        commands[next++] = CMD_TEXT;
+        commands[next++] = packPair(Margin, MenuHeight + VolumeRowHeight / 2);
+        commands[next++] = packPair(27, OPT_CENTERY);
+        next += writeString(commands + next, volumeText);
+    }
     for (std::size_t i = 0; i < ButtonCount; ++i) {
-        const ButtonPosition position = buttonPosition(i);
+        const ButtonBounds bounds = buttonBounds(i, m_ShowFlowMeter);
         const auto state = buttonState(Buttons[i].button, active, enabled);
         const bool disabled = state == ButtonState::Disabled;
         const uint32_t color = state == ButtonState::Active ? ActiveColor
@@ -407,8 +468,8 @@ bool RiverdiRVT43::drawButtons(Button active, bool enabled)
         commands[next++] = color;
         commands[next++] = disabled ? COLOR_RGB(65, 75, 68) : COLOR_RGB(255, 255, 255);
         commands[next++] = CMD_BUTTON;
-        commands[next++] = packPair(position.x, position.y);
-        commands[next++] = packPair(ButtonWidth, ButtonHeight);
+        commands[next++] = packPair(bounds.x, bounds.y);
+        commands[next++] = packPair(ButtonWidth, bounds.height);
         commands[next++] = packPair(ButtonFont, OPT_FLAT);
         next += writeString(commands + next, Buttons[i].label);
     }
@@ -434,9 +495,9 @@ bool RiverdiRVT43::readTouch()
         const uint16_t x = position >> 16;
         const uint16_t y = position & 0xFFFF;
         for (std::size_t i = 0; i < ButtonCount; ++i) {
-            const ButtonPosition button = buttonPosition(i);
+            const ButtonBounds button = buttonBounds(i, m_ShowFlowMeter);
             if (x >= button.x && x < button.x + ButtonWidth
-                && y >= button.y && y < button.y + ButtonHeight) {
+                && y >= button.y && y < button.y + button.height) {
                 touched = Buttons[i].button;
                 break;
             }

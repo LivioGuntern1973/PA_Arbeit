@@ -61,9 +61,11 @@ public:
      * @brief Start the display thread and initialize the panel asynchronously.
      *
      * Use getState() to check the result of initialization.
+     * @param view The initial display view.
+     * @param showFlowMeter Show the flowmeter status in the button view.
      * @pre Call from thread context after Mbed OS has started.
      */
-    explicit RiverdiRVT43(View view = View::Text);
+    explicit RiverdiRVT43(View view = View::Text, bool showFlowMeter = false);
 
     /**
      * @brief Request shutdown and join the display thread.
@@ -95,6 +97,12 @@ public:
      */
     void setButtons(Button active = Button::None, bool enabled = true);
 
+    /**
+     * @brief Update the short-term totalizer in whole milliliters and the bubble warning.
+     * @pre Call from thread context with the flowmeter status enabled.
+     */
+    void setFlowMeterStatus(int32_t volumeMl, bool bubblesDetected);
+
     /** @brief Read a button's current display and input state from thread context. */
     ButtonState getButtonState(Button button) const;
 
@@ -119,6 +127,7 @@ private:
     static constexpr uint32_t InterruptFlag = 1U << 2;  ///< PA10 detected a falling edge on INT_N.
 
     const View m_View;
+    const bool m_ShowFlowMeter;
     Gpu_Hal_Context_t m_Host{};                        ///< EVE context owned by the display thread.
     mutable rtos::Mutex m_Mutex;                      ///< Protects the frame and button state shared with callers.
     char m_Text[MaxTextLength + 1]{};
@@ -126,6 +135,8 @@ private:
     Button m_PendingPress = Button::None;
     Button m_HeldButton = Button::None;
     bool m_ButtonsEnabled = true;
+    int32_t m_VolumeMl = 0;
+    bool m_BubblesDetected = false;
     bool m_TouchDown = true;                           ///< Wait for a release before accepting the first press.
     std::atomic<State> m_State{State::Initializing};   ///< Status shared with callers.
     rtos::Thread m_Thread;                             ///< Thread that owns the EVE host and processes display updates.
@@ -161,7 +172,7 @@ private:
     bool drawText(const char *text);
 
     bool drawFrame();
-    bool drawButtons(Button active, bool enabled);
+    bool drawButtons(Button active, bool enabled, int32_t volumeMl, bool bubblesDetected);
     bool readTouch();
     bool writeCommands(const uint32_t *commands, std::size_t wordCount);
 

@@ -36,8 +36,14 @@ int main()
         thread_sleep_for(PollIntervalMs);
     }
 
+
     Button active = Button::None;
     bool stopping = false;
+
+    
+    DigitalOut userLed(LED1, 1);
+
+    
     while (display.getState() == RiverdiRVT43::State::Ready) {
         const bool readyToDose = dosing.getState() == 0;
         const Button pressed = display.takeButtonPress();

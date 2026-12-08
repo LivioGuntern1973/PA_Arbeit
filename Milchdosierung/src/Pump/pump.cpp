@@ -75,7 +75,7 @@ void Pump::setRampTimeStart(float duration)
 {
     m_rampTimeStart = duration > 0.1f ? duration : 0.1f;
 }
-float Pump::getdurationStart() const
+float Pump::getRampTimeStart() const
 {
     return m_rampTimeStart;
 }

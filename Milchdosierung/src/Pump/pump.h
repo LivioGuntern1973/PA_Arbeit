@@ -135,7 +135,7 @@ public:
      *
      * @return float The maximum duration for starting in seconds.
      */
-    float getdurationStart() const;
+    float getRampTimeStart() const;
 
     /**
      * @brief Set the duration for stopping the pump.

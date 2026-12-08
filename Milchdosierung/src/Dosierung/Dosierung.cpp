@@ -143,7 +143,7 @@ void Dosierung::beginDispensing(float volume, bool automatic)
         || !std::isfinite(m_maxPumpVoltage) || m_maxPumpVoltage <= 0.0f
         || !std::isfinite(configuredVelocity) || configuredVelocity <= 0.0f
         || !std::isfinite(velocityLimit) || velocityLimit <= 0.0f
-        || !std::isfinite(pump.getdurationStart())
+        || !std::isfinite(pump.getRampTimeStart())
         || !std::isfinite(pump.getRampTimeStop())
         || (automatic && !flowmeter && m_maxPumpFlowRate <= 0.0f)) {
         return; // Validate before changing either the active command or its volume.

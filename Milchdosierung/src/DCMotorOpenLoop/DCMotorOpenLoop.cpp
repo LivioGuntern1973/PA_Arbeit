@@ -1,4 +1,5 @@
 #include "DCMotorOpenLoop.h"
+#include "MilkMate.h"
 
 
 DCMotorOpenLoop::DCMotorOpenLoop(PinName pwm_pin,
@@ -17,6 +18,19 @@ DCMotorOpenLoop::DCMotorOpenLoop(PinName pwm_pin,
                                                      , m_BufferedSerial(USBTX, USBRX)
 #endif
 {
+
+#ifdef MILKMATE_H_
+    m_FastPWM.period(1.0 / PUMP_PWM_FREQUENCY_HZ);
+#else
+    //m_FastPWM.period(m_pwm_min);???
+#endif
+
+#ifdef NEW_PES_BOARD_VERSION
+    m_FastPWM.write(0.0f);
+#else
+    m_FastPWM.write(0.5f);
+#endif
+
     // motor parameters
     m_voltage_max = voltage_max;
     m_pwm_min = (pwm_min < 0.0f) ? 0.0f :

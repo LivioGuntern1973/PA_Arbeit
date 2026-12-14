@@ -21,8 +21,6 @@ DCMotorOpenLoop::DCMotorOpenLoop(PinName pwm_pin,
 
 #ifdef MILKMATE_H_
     m_FastPWM.period(1.0 / PUMP_PWM_FREQUENCY_HZ);
-#else
-    //m_FastPWM.period(m_pwm_min);???
 #endif
 
 #ifdef NEW_PES_BOARD_VERSION

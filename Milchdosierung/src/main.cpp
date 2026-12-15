@@ -72,8 +72,9 @@ int main()
             }
         }
 
-        
+        #if 0
         printf("BubbleDetectionLevel %d \n", dosing.flowmeter->getBubbleDetectionLevel());
+        #endif
 
         display.setButtons(active, readyToDose);
         if (flowMeter) {

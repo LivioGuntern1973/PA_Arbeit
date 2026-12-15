@@ -103,12 +103,6 @@ float FlowMeter::getSpeedOfSound() const
     return m_speedOfSound;
 }
 
-void FlowMeter::setBubbleDetectionLevel(uint8_t level)
-{
-    ScopedMutexLock lock(m_Mutex);
-    m_bubbleDetectionLevel = (level <= 4) ? level : 4;
-}
-
 uint8_t FlowMeter::getBubbleDetectionLevel() const
 {
     ScopedMutexLock lock(m_Mutex);

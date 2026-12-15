@@ -30,7 +30,7 @@ int main()
     Dosierung dosing(pumpParameters);
 #endif
     dosing.setVolumeCorrection(-5.0f);
-    dosing.pump.ignoreError();
+ //   dosing.pump.ignoreError();
 
     const FlowMeter *const flowMeter = dosing.flowmeter.get();
     RiverdiRVT43 display(RiverdiRVT43::View::Buttons, flowMeter != nullptr);
@@ -71,6 +71,9 @@ int main()
                 active = pressed;
             }
         }
+
+        
+        printf("BubbleDetectionLevel %d \n", dosing.flowmeter->getBubbleDetectionLevel());
 
         display.setButtons(active, readyToDose);
         if (flowMeter) {

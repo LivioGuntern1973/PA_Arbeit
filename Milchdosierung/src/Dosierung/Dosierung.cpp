@@ -131,7 +131,12 @@ uint16_t Dosierung::getState()
 
 uint16_t Dosierung::getBubbleState() const
 {
-    return flowmeter ? flowmeter->getBubbleDetectionLevel() : 0;
+    if (flowmeter->getBubbleDetectionLevel() > 3)
+    {
+        return 1;
+    } else {
+        return 0;
+    }
 }
 
 void Dosierung::beginDispensing(float volume, bool automatic)

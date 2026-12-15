@@ -105,18 +105,6 @@ public:
     float getSpeedOfSound() const;
 
     /**
-     * @brief Set the bubble detection level.
-     *
-     * @param level The bubble detection level
-     *              0 – No air 
-     *              1 – Small amount of air
-     *              2 – Medium amount of air 
-     *              3 – High amount of air
-     *              4 – Severe / completely air
-     */
-    void setBubbleDetectionLevel(uint8_t level);
-
-    /**
      * @brief Get the bubble detection level.
      *
      * @return uint8_t The bubble detection level.

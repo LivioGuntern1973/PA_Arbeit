@@ -126,11 +126,14 @@ private:
     static constexpr uint32_t UpdateFlag = 1U << 1;     ///< A frame update is pending.
     static constexpr uint32_t InterruptFlag = 1U << 2;  ///< PA10 detected a falling edge on INT_N.
 
+    enum class Screen { Home, Menu, Cleaning };
+
     const View m_View;
     const bool m_ShowFlowMeter;
     Gpu_Hal_Context_t m_Host{};                        ///< EVE context owned by the display thread.
     mutable rtos::Mutex m_Mutex;                      ///< Protects the frame and button state shared with callers.
     char m_Text[MaxTextLength + 1]{};
+    Screen m_Screen = Screen::Home;                   ///< Changed by the display thread under m_Mutex.
     Button m_ActiveButton = Button::None;
     Button m_PendingPress = Button::None;
     Button m_HeldButton = Button::None;
@@ -173,6 +176,9 @@ private:
 
     bool drawFrame();
     bool drawButtons(Button active, bool enabled, int32_t volumeMl, bool bubblesDetected);
+    bool drawMenu();
+    bool drawCleaning(uint16_t remainingMs);
+    bool runCleaning();
     bool readTouch();
     bool writeCommands(const uint32_t *commands, std::size_t wordCount);
 

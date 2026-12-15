@@ -5,6 +5,7 @@
 
 #include "Riverdi-RVT43.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -20,6 +21,8 @@ constexpr milliseconds BootTimeout{500};
 constexpr milliseconds BootPollInterval{10};
 constexpr milliseconds FrameTimeout{250};
 constexpr milliseconds TouchPollInterval{10};
+constexpr milliseconds CleaningDuration{30000};
+constexpr milliseconds CleaningRefreshInterval{100};
 constexpr uint16_t DisplayEnable = 1U << 15;
 constexpr uint16_t PanelDriveStrength = 1U << 12;
 constexpr uint16_t InterruptMask = INT_SWAP;
@@ -49,10 +52,14 @@ constexpr int Rows = ButtonCount / Columns;
 constexpr uint16_t PortraitWidth = DispHeight;
 constexpr uint16_t PortraitHeight = DispWidth;
 constexpr uint16_t MenuHeight = 76;
+constexpr uint16_t MenuCenterY = MenuHeight / 2;
 constexpr uint16_t VolumeRowHeight = 42;
 constexpr int Margin = 16;
 constexpr int Gap = 12;
-constexpr uint16_t ButtonWidth = (PortraitWidth - 2 * Margin - (Columns - 1) * Gap) / Columns;
+constexpr uint16_t IconRight = PortraitWidth - Margin;
+constexpr uint16_t IconLeft = IconRight - 24;
+constexpr uint16_t ContentWidth = PortraitWidth - 2 * Margin;
+constexpr uint16_t ButtonWidth = (ContentWidth - (Columns - 1) * Gap) / Columns;
 constexpr uint16_t ButtonFont = 28;
 constexpr uint32_t AvailableColor = 0x4E705F;
 constexpr uint32_t ActiveColor = 0x087D31;
@@ -61,7 +68,22 @@ constexpr uint32_t DisabledColor = 0xC7CBC8;
 struct ButtonBounds {
     uint16_t x;
     uint16_t y;
+    uint16_t width;
     uint16_t height;
+
+    bool contains(uint16_t touchX, uint16_t touchY) const
+    {
+        return touchX >= x && touchX < x + width && touchY >= y && touchY < y + height;
+    }
+};
+
+constexpr ButtonBounds HeaderIconBounds{PortraitWidth - 56, 0, 56, MenuHeight};
+constexpr uint16_t MenuButtonHeight = 80;
+constexpr ButtonBounds CleanBounds{
+    Margin, (PortraitHeight - 2 * MenuButtonHeight - Gap) / 2, ContentWidth, MenuButtonHeight
+};
+constexpr ButtonBounds BackBounds{
+    Margin, PortraitHeight - Margin - MenuButtonHeight, ContentWidth, MenuButtonHeight
 };
 
 ButtonBounds buttonBounds(std::size_t index, bool showFlowMeter)
@@ -70,7 +92,7 @@ ButtonBounds buttonBounds(std::size_t index, bool showFlowMeter)
     const uint16_t height = (PortraitHeight - top - 2 * Margin - (Rows - 1) * Gap) / Rows;
     const uint16_t x = Margin + (index % Columns) * (ButtonWidth + Gap);
     const uint16_t y = top + Margin + (index / Columns) * (height + Gap);
-    return {x, y, height};
+    return {x, y, ButtonWidth, height};
 }
 
 ButtonState buttonState(Button button, Button active, bool enabled)
@@ -98,6 +120,44 @@ std::size_t writeString(uint32_t *destination, const char *text)
     destination[words - 1] = 0; // Pad the terminated string to a complete command word.
     std::memcpy(destination, text, bytes);
     return words;
+}
+
+constexpr uint32_t ScreenHeader[] = {
+    CMD_DLSTART,
+    CLEAR_COLOR_RGB(243, 246, 241),
+    CLEAR(1, 1, 1),
+    SAVE_CONTEXT(),
+    SCISSOR_XY(0, 0),
+    SCISSOR_SIZE(PortraitWidth, MenuHeight),
+    CLEAR_COLOR_RGB(23, 53, 42),
+    CLEAR(1, 0, 0),
+    RESTORE_CONTEXT(),
+    COLOR_RGB(243, 246, 241),
+    CMD_TEXT,
+    packPair(Margin, MenuCenterY),
+    packPair(30, OPT_CENTERY),
+};
+constexpr std::size_t ScreenHeaderWords = sizeof(ScreenHeader) / sizeof(ScreenHeader[0]);
+
+std::size_t writeHeader(uint32_t *commands, const char *title)
+{
+    std::memcpy(commands, ScreenHeader, sizeof(ScreenHeader));
+    return ScreenHeaderWords + writeString(commands + ScreenHeaderWords, title);
+}
+
+constexpr std::size_t ButtonHeaderWords = 7;
+
+std::size_t writeButton(uint32_t *commands, const ButtonBounds &bounds, const char *label,
+                        uint32_t color, bool disabled = false)
+{
+    commands[0] = CMD_FGCOLOR;
+    commands[1] = color;
+    commands[2] = disabled ? COLOR_RGB(65, 75, 68) : COLOR_RGB(255, 255, 255);
+    commands[3] = CMD_BUTTON;
+    commands[4] = packPair(bounds.x, bounds.y);
+    commands[5] = packPair(bounds.width, bounds.height);
+    commands[6] = packPair(ButtonFont, OPT_FLAT);
+    return ButtonHeaderWords + writeString(commands + ButtonHeaderWords, label);
 }
 } // namespace
 
@@ -154,7 +214,9 @@ void RiverdiRVT43::setButtons(Button active, bool enabled)
     if (buttonState(m_HeldButton, active, enabled) == ButtonState::Disabled) {
         m_HeldButton = Button::None;
     }
-    m_Thread.flags_set(UpdateFlag);
+    if (m_Screen == Screen::Home) {
+        m_Thread.flags_set(UpdateFlag);
+    }
 }
 
 void RiverdiRVT43::setFlowMeterStatus(int32_t volumeMl, bool bubblesDetected)
@@ -167,13 +229,16 @@ void RiverdiRVT43::setFlowMeterStatus(int32_t volumeMl, bool bubblesDetected)
 
     m_VolumeMl = volumeMl;
     m_BubblesDetected = bubblesDetected;
-    m_Thread.flags_set(UpdateFlag);
+    if (m_Screen == Screen::Home) {
+        m_Thread.flags_set(UpdateFlag);
+    }
 }
 
 RiverdiRVT43::ButtonState RiverdiRVT43::getButtonState(Button button) const
 {
     mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
-    const bool enabled = m_View == View::Buttons && getState() == State::Ready && m_ButtonsEnabled;
+    const bool enabled = m_View == View::Buttons && m_Screen == Screen::Home
+                         && getState() == State::Ready && m_ButtonsEnabled;
     return buttonState(button, m_ActiveButton, enabled);
 }
 
@@ -201,6 +266,9 @@ void RiverdiRVT43::threadTask()
     if (initialize()) {
         m_State.store(State::Ready);
         while (!stopRequested()) {
+            if (m_Screen == Screen::Cleaning && !runCleaning()) {
+                break;
+            }
             if (m_View == View::Buttons) {
                 rtos::ThisThread::flags_wait_any_for(StopFlag | UpdateFlag, TouchPollInterval, false);
             } else {
@@ -355,6 +423,11 @@ bool RiverdiRVT43::drawText(const char *text)
 
 bool RiverdiRVT43::drawFrame()
 {
+    if (m_Screen == Screen::Menu) {
+        rtos::ThisThread::flags_clear(UpdateFlag);
+        return drawMenu();
+    }
+
     if (m_View == View::Buttons) {
         Button active;
         bool enabled;
@@ -382,25 +455,13 @@ bool RiverdiRVT43::drawFrame()
 
 bool RiverdiRVT43::drawButtons(Button active, bool enabled, int32_t volumeMl, bool bubblesDetected)
 {
-    constexpr char MenuTitle[] = "MilkMate";
-    constexpr uint16_t MenuCenterY = MenuHeight / 2;
-    constexpr uint16_t IconRight = PortraitWidth - Margin;
-    constexpr uint16_t IconLeft = IconRight - 24;
+    constexpr char Title[] = "MilkMate";
     constexpr uint16_t IconLineGap = 8;
     constexpr uint16_t WarningX = IconLeft - 40;
     constexpr uint16_t WarningHalfWidth = 17;
-    constexpr uint32_t header[] = {
-        CMD_DLSTART,
-        CLEAR_COLOR_RGB(243, 246, 241),
-        CLEAR(1, 1, 1),
+    const uint32_t menuIcon[] = {
         SAVE_CONTEXT(),
-        SCISSOR_XY(0, 0),
-        SCISSOR_SIZE(PortraitWidth, MenuHeight),
-        CLEAR_COLOR_RGB(23, 53, 42),
-        CLEAR(1, 0, 0),
-        RESTORE_CONTEXT(),
-        COLOR_RGB(243, 246, 241),
-        SAVE_CONTEXT(),
+        active == Button::None ? COLOR_RGB(243, 246, 241) : COLOR_RGB(145, 164, 156),
         LINE_WIDTH(2 * 16),
         BEGIN(LINES),
         VERTEX2F(IconLeft * 16, (MenuCenterY - IconLineGap) * 16),
@@ -411,9 +472,6 @@ bool RiverdiRVT43::drawButtons(Button active, bool enabled, int32_t volumeMl, bo
         VERTEX2F(IconRight * 16, (MenuCenterY + IconLineGap) * 16),
         END(),
         RESTORE_CONTEXT(),
-        CMD_TEXT,
-        packPair(Margin, MenuCenterY),
-        packPair(30, OPT_CENTERY),
     };
     constexpr uint32_t warning[] = {
         SAVE_CONTEXT(),
@@ -436,15 +494,17 @@ bool RiverdiRVT43::drawButtons(Button active, bool enabled, int32_t volumeMl, bo
         RESTORE_CONTEXT(),
     };
 
-    constexpr std::size_t HeaderWords = sizeof(header) / sizeof(header[0]);
-    constexpr std::size_t TitleWords = wordsForBytes(sizeof(MenuTitle));
+    constexpr std::size_t TitleWords = wordsForBytes(sizeof(Title));
+    constexpr std::size_t IconWords = sizeof(menuIcon) / sizeof(menuIcon[0]);
     constexpr std::size_t WarningWords = sizeof(warning) / sizeof(warning[0]);
     constexpr std::size_t VolumeTextSize = sizeof("Gepumptes Volumen: -2147483648 ml");
     constexpr std::size_t VolumeWords = 4 + wordsForBytes(VolumeTextSize);
-    constexpr std::size_t WordsPerButton = 7 + wordsForBytes(sizeof(Buttons[0].label));
-    uint32_t commands[HeaderWords + TitleWords + WarningWords + VolumeWords + ButtonCount * WordsPerButton + 2];
-    std::memcpy(commands, header, sizeof(header));
-    std::size_t next = HeaderWords + writeString(commands + HeaderWords, MenuTitle);
+    constexpr std::size_t WordsPerButton = ButtonHeaderWords + wordsForBytes(sizeof(Buttons[0].label));
+    uint32_t commands[ScreenHeaderWords + TitleWords + IconWords + WarningWords + VolumeWords
+                      + ButtonCount * WordsPerButton + 2];
+    std::size_t next = writeHeader(commands, Title);
+    std::memcpy(commands + next, menuIcon, sizeof(menuIcon));
+    next += IconWords;
     if (m_ShowFlowMeter) {
         if (bubblesDetected) {
             std::memcpy(commands + next, warning, sizeof(warning));
@@ -464,18 +524,121 @@ bool RiverdiRVT43::drawButtons(Button active, bool enabled, int32_t volumeMl, bo
         const bool disabled = state == ButtonState::Disabled;
         const uint32_t color = state == ButtonState::Active ? ActiveColor
                              : disabled ? DisabledColor : AvailableColor;
-        commands[next++] = CMD_FGCOLOR;
-        commands[next++] = color;
-        commands[next++] = disabled ? COLOR_RGB(65, 75, 68) : COLOR_RGB(255, 255, 255);
-        commands[next++] = CMD_BUTTON;
-        commands[next++] = packPair(bounds.x, bounds.y);
-        commands[next++] = packPair(ButtonWidth, bounds.height);
-        commands[next++] = packPair(ButtonFont, OPT_FLAT);
-        next += writeString(commands + next, Buttons[i].label);
+        next += writeButton(commands + next, bounds, Buttons[i].label, color, disabled);
     }
     commands[next++] = DISPLAY();
     commands[next++] = CMD_SWAP;
     return writeCommands(commands, next) && waitForSwap();
+}
+
+bool RiverdiRVT43::drawMenu()
+{
+    constexpr char Title[] = "Menu";
+    constexpr char CleanLabel[] = "Display reinigen";
+    constexpr char BackLabel[] = "Zur Startseite";
+    constexpr uint16_t IconCenterX = (IconLeft + IconRight) / 2;
+    constexpr uint16_t IconBottom = MenuCenterY + 12;
+    constexpr uint32_t homeIcon[] = {
+        SAVE_CONTEXT(),
+        COLOR_RGB(243, 246, 241),
+        LINE_WIDTH(2 * 16),
+        BEGIN(LINE_STRIP),
+        VERTEX2F(IconLeft * 16, (MenuCenterY - 2) * 16),
+        VERTEX2F(IconCenterX * 16, (MenuCenterY - 14) * 16),
+        VERTEX2F(IconRight * 16, (MenuCenterY - 2) * 16),
+        VERTEX2F(IconRight * 16, IconBottom * 16),
+        VERTEX2F((IconCenterX + 4) * 16, IconBottom * 16),
+        VERTEX2F((IconCenterX + 4) * 16, (MenuCenterY + 4) * 16),
+        VERTEX2F((IconCenterX - 4) * 16, (MenuCenterY + 4) * 16),
+        VERTEX2F((IconCenterX - 4) * 16, IconBottom * 16),
+        VERTEX2F(IconLeft * 16, IconBottom * 16),
+        VERTEX2F(IconLeft * 16, (MenuCenterY - 2) * 16),
+        END(),
+        RESTORE_CONTEXT(),
+    };
+    constexpr std::size_t IconWords = sizeof(homeIcon) / sizeof(homeIcon[0]);
+    constexpr std::size_t MenuWords = 2 * ButtonHeaderWords
+                                      + wordsForBytes(sizeof(CleanLabel)) + wordsForBytes(sizeof(BackLabel));
+    uint32_t commands[ScreenHeaderWords + wordsForBytes(sizeof(Title)) + IconWords + MenuWords + 2];
+    std::size_t next = writeHeader(commands, Title);
+    std::memcpy(commands + next, homeIcon, sizeof(homeIcon));
+    next += IconWords;
+    next += writeButton(commands + next, CleanBounds, CleanLabel, ActiveColor);
+    next += writeButton(commands + next, BackBounds, BackLabel, AvailableColor);
+    commands[next++] = DISPLAY();
+    commands[next++] = CMD_SWAP;
+    return writeCommands(commands, next) && waitForSwap();
+}
+
+bool RiverdiRVT43::drawCleaning(uint16_t remainingMs)
+{
+    constexpr char Title[] = "Display reinigen";
+    constexpr uint16_t CenterY = PortraitHeight / 2;
+    constexpr std::size_t HeaderWords = 7;
+    constexpr std::size_t LabelWords = 3;
+    char remainingText[sizeof("Noch 30 s")];
+    const unsigned remainingSeconds = (remainingMs + 999U) / 1000U;
+    std::snprintf(remainingText, sizeof(remainingText), "Noch %u s", remainingSeconds);
+
+    const uint32_t progress[] = {
+        CMD_BGCOLOR,
+        DisabledColor,
+        COLOR_RGB(8, 125, 49),
+        CMD_PROGRESS,
+        packPair(Margin, CenterY - 12),
+        packPair(ContentWidth, 24),
+        packPair(OPT_FLAT, remainingMs),
+        static_cast<uint32_t>(CleaningDuration.count()),
+        DISPLAY(),
+        CMD_SWAP,
+    };
+    constexpr std::size_t ProgressWords = sizeof(progress) / sizeof(progress[0]);
+    uint32_t commands[HeaderWords + wordsForBytes(sizeof(Title)) + LabelWords
+                      + wordsForBytes(sizeof(remainingText)) + ProgressWords] = {
+        CMD_DLSTART,
+        CLEAR_COLOR_RGB(243, 246, 241),
+        CLEAR(1, 1, 1),
+        COLOR_RGB(23, 53, 42),
+        CMD_TEXT,
+        packPair(PortraitWidth / 2, CenterY - 60),
+        packPair(30, OPT_CENTER),
+    };
+    std::size_t next = HeaderWords + writeString(commands + HeaderWords, Title);
+    commands[next++] = CMD_TEXT;
+    commands[next++] = packPair(PortraitWidth / 2, CenterY + 48);
+    commands[next++] = packPair(ButtonFont, OPT_CENTER);
+    next += writeString(commands + next, remainingText);
+    std::memcpy(commands + next, progress, sizeof(progress));
+    return writeCommands(commands, next + ProgressWords) && waitForSwap();
+}
+
+bool RiverdiRVT43::runCleaning()
+{
+    if (!drawCleaning(CleaningDuration.count())) {
+        return false;
+    }
+
+    auto now = Clock::now();
+    const auto deadline = now + CleaningDuration;
+    for (;;) {
+        rtos::ThisThread::flags_wait_any_until(StopFlag, std::min(now + CleaningRefreshInterval, deadline), false);
+        if (stopRequested()) {
+            return false;
+        }
+        now = Clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        if (!drawCleaning(std::chrono::duration_cast<milliseconds>(deadline - now).count())) {
+            return false;
+        }
+    }
+
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+    m_Screen = Screen::Home;
+    m_TouchDown = true; // Require a release before accepting another press.
+    m_Thread.flags_set(UpdateFlag);
+    return true;
 }
 
 bool RiverdiRVT43::readTouch()
@@ -490,22 +653,41 @@ bool RiverdiRVT43::readTouch()
     }
 
     const bool touchDown = position != NoTouch;
+    const bool newPress = touchDown && !m_TouchDown;
+    m_TouchDown = touchDown;
+    const uint16_t x = position >> 16;
+    const uint16_t y = position & 0xFFFF;
+
+    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
+    if (m_Screen == Screen::Menu) {
+        if (m_ActiveButton != Button::None
+            || (newPress && (HeaderIconBounds.contains(x, y) || BackBounds.contains(x, y)))) {
+            m_Screen = Screen::Home;
+            m_Thread.flags_set(UpdateFlag);
+        } else if (newPress && CleanBounds.contains(x, y)) {
+            m_Screen = Screen::Cleaning;
+        }
+        return true;
+    }
+    if (newPress && m_ActiveButton == Button::None && m_PendingPress == Button::None
+        && HeaderIconBounds.contains(x, y)) {
+        m_Screen = Screen::Menu;
+        m_HeldButton = Button::None;
+        m_Thread.flags_set(UpdateFlag);
+        return true;
+    }
+
     Button touched = Button::None;
     if (touchDown) {
-        const uint16_t x = position >> 16;
-        const uint16_t y = position & 0xFFFF;
         for (std::size_t i = 0; i < ButtonCount; ++i) {
-            const ButtonBounds button = buttonBounds(i, m_ShowFlowMeter);
-            if (x >= button.x && x < button.x + ButtonWidth
-                && y >= button.y && y < button.y + button.height) {
+            if (buttonBounds(i, m_ShowFlowMeter).contains(x, y)) {
                 touched = Buttons[i].button;
                 break;
             }
         }
     }
 
-    mbed::ScopedLock<rtos::Mutex> lock(m_Mutex);
-    if (!m_TouchDown && buttonState(touched, m_ActiveButton, m_ButtonsEnabled) != ButtonState::Disabled) {
+    if (newPress && buttonState(touched, m_ActiveButton, m_ButtonsEnabled) != ButtonState::Disabled) {
         m_HeldButton = touched;
         if (m_PendingPress == Button::None) {
             m_PendingPress = touched;
@@ -514,7 +696,6 @@ bool RiverdiRVT43::readTouch()
         // Sliding out ends the hold. A new press requires lifting the finger.
         m_HeldButton = Button::None;
     }
-    m_TouchDown = touchDown;
     return true;
 }
 

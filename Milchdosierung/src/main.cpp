@@ -11,7 +11,7 @@ int main()
 {
     using Button = RiverdiRVT43::Button;
 
-    constexpr int MotorIndex = 3; // Pump 0..3 on the MilkMate board.
+    constexpr int MotorIndex = MotorIndexFromMilkmate_h; // Pump 0..3 on the MilkMate board.
     constexpr int PollIntervalMs = 10;
     const PumpParameters pumpParameters = {
         milk_pins::MOTOR_PWM[MotorIndex],

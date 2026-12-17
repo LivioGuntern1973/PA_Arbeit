@@ -111,6 +111,10 @@ Big shoutout to Maciej Szarek for his help and the support (https://github.com/s
 
 Fast prototyping in robotics focuses on quickly building and testing a simple version of the system rather than aiming for perfection from the start. Through iterative development, each prototype helps identify and fix issues, leading to gradual improvements. This approach saves time and cost, encourages experimentation, and ensures that the final design is optimized based on real-world performance. Additionally, hardware and software evolve together, allowing adjustments to both as new challenges arise. Instead of spending too much time planning, build, test, and refine — learning from each iteration.
 
+## MilkMate firmware documentation
+
+See the [MilkMate Firmware Overview](docs/markdown/milkmate.md) for the project modules. Run `doxygen Doxyfile` from the repository root and open `docs/doxygen/html/index.html` to browse the generated reference.
+
 # Table of Contents
 1. [Course Setup](#course-setup)
     * [Accounts](docs/markdown/course_setup.md#accounts)

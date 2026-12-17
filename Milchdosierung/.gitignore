@@ -7,4 +7,5 @@
 BUILD
 mbed-os
 docs/review
+/docs/doxygen/
 __pycache__

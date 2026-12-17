@@ -1,3 +1,7 @@
+/**
+ * @file
+ * @brief Connects the touchscreen controls to automatic and manual dosing.
+ */
 #include "Dosierung/Dosierung.h"
 #include "MilkMatePinMap.h"
 #include "Riverdi-RVT43/Riverdi-RVT43.h"

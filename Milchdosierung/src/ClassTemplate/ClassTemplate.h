@@ -44,6 +44,7 @@ public:
      * @brief Construct a new ClassTemplate object.
      *
      * @param pwm_pin The pin name for PWM control of the motor.
+     * @param direction_pin The pin name for the motor direction signal.
      * @param voltage_max The maximum voltage for the motor (default: 12.0f).
      * @param pwm_min Minimum PWM magnitude for nonzero commands, from 0.0f to 1.0f.
      */

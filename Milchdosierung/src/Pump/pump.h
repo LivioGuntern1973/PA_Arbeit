@@ -154,7 +154,7 @@ public:
     /**
      * @brief Set the minimum voltage for the motor.
      *
-     * @param duration The minimum voltage for the motor in volts.
+     * @param voltage_min The minimum voltage for the motor in volts.
      */
     void setVoltageMin(float voltage_min);
 

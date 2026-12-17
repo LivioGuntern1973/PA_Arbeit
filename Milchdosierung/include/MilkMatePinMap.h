@@ -1,3 +1,7 @@
+/**
+ * @file
+ * @brief Pin assignments for the MilkMate board.
+ */
 #ifndef MILKMATE_PIN_MAP_H
 #define MILKMATE_PIN_MAP_H
 

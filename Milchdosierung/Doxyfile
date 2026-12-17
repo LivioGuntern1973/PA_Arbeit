@@ -1,0 +1,24 @@
+# Run from the project root with: doxygen Doxyfile
+PROJECT_NAME           = MilkMate
+PROJECT_BRIEF          = "Firmware für die Milchdosierung"
+OUTPUT_DIRECTORY       = docs/doxygen
+
+# Render the section tags used by the existing comments.
+ALIASES                = "dependencies=@par Dependencies" "usage=@par Usage"
+
+# Document firmware and local libraries from the repository.
+INPUT                  = src include lib docs/markdown/milkmate.md
+RECURSIVE              = YES
+FILE_PATTERNS          = *.h *.hpp *.c *.cpp *.md
+EXCLUDE                = lib/eigen-lib lib/riverdi-eve
+USE_MDFILE_AS_MAINPAGE  = docs/markdown/milkmate.md
+
+# Include internal and undocumented symbols in the reference.
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+SOURCE_BROWSER         = YES
+
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+HAVE_DOT               = NO
